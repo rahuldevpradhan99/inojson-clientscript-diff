@@ -112,7 +112,7 @@ export const JsonEngine = {
   },
 
   /**
-   * Helper to build a normalized clientscript descriptor
+   * Helper to build a normalized clientscript description
    */
   buildClientScriptEntry(csObj, parent, key, path) {
     const knownKeys = ["prescript", "postscript", "onSaveScript"];
@@ -257,6 +257,205 @@ export const JsonEngine = {
     targetBlock.targetObj[scriptKey] = normalizedScript;
 
     // Serialize with matching indentation
+    const indent = typeof indentation === "string" ? indentation : (indentation || 2);
+    const updatedJsonString = JSON.stringify(cloned, null, indent);
+
+    return {
+      updatedObj: cloned,
+      updatedJsonString
+    };
+  },
+
+  /**
+   * Detect whether a parsed JSON document is a Bundle (clientscripts), Template (widget javascript),
+   * both, or plain JSON.
+   */
+  detectDocumentType(rootObj) {
+    const bundleBlocks = this.findAllClientScripts(rootObj);
+    const templateWidgets = this.findAllTemplateWidgets(rootObj);
+    const hasBundle = bundleBlocks.length > 0;
+    const hasTemplate = templateWidgets.length > 0;
+
+    let type = "json";
+    if (hasBundle && hasTemplate) type = "both";
+    else if (hasTemplate) type = "template";
+    else if (hasBundle) type = "bundle";
+
+    return { type, hasBundle, hasTemplate, bundleBlocks, templateWidgets };
+  },
+
+  /**
+   * Find all widget-level JavaScript entries inside a Form/Template JSON
+   * (e.g. desktopView.schema.tabs[].fields[].javascript, nested fields/containers,
+   * pasted tabs/fields arrays, or single widget objects).
+   */
+  findAllTemplateWidgets(rootObj, path = "$") {
+    const results = [];
+    if (!rootObj || typeof rootObj !== "object") return results;
+
+    const seenObjects = new WeakSet();
+    const keyCounts = new Map();
+    const templateName = typeof rootObj.name === "string" ? rootObj.name : "";
+    const templateId = rootObj.id !== undefined ? String(rootObj.id) : "";
+
+    const registerWidget = (widgetObj, ctx) => {
+      if (!widgetObj || typeof widgetObj !== "object" || seenObjects.has(widgetObj)) return;
+      seenObjects.add(widgetObj);
+
+      const hasJsProp = typeof widgetObj.javascript === "string";
+      const hasJsFlag = widgetObj.isJavascript === true;
+      if (!hasJsProp && !hasJsFlag) return;
+
+      const widgetName = typeof widgetObj.name === "string" && widgetObj.name.trim() ? widgetObj.name.trim() : "(unnamed)";
+      const widgetLabel =
+        (typeof widgetObj.text === "string" && widgetObj.text.trim()) ||
+        (typeof widgetObj.label === "string" && widgetObj.label.trim()) ||
+        widgetName;
+      const widgetType =
+        (typeof widgetObj.widget === "string" && widgetObj.widget.trim()) || "widget";
+
+      const baseIdParts = [];
+      if (ctx.viewName && ctx.viewName !== "desktopView") baseIdParts.push(ctx.viewName);
+      if (ctx.tabName) baseIdParts.push(ctx.tabName);
+      baseIdParts.push(widgetName);
+      const baseId = baseIdParts.join("::");
+      const count = (keyCounts.get(baseId) || 0) + 1;
+      keyCounts.set(baseId, count);
+      const id = count > 1 ? `${baseId}#${count}` : baseId;
+
+      const raw = typeof widgetObj.javascript === "string" ? widgetObj.javascript : "";
+      const hasCrLf = raw.includes("\r\n");
+
+      results.push({
+        id,
+        widgetName,
+        widgetLabel,
+        widgetType,
+        tabName: ctx.tabName || "",
+        tabLabel: ctx.tabLabel || ctx.tabName || "",
+        viewName: ctx.viewName || "",
+        templateName,
+        templateId,
+        widgetPath: ctx.currentPath,
+        path: `${ctx.currentPath}.javascript`,
+        isJavascript: Boolean(widgetObj.isJavascript),
+        exists: hasJsProp,
+        hasScriptContent: raw.trim().length > 0,
+        raw,
+        hasCrLf,
+        readable: this.toReadableJs(raw),
+        targetObj: widgetObj
+      });
+    };
+
+    const traverse = (node, currentPath, ctx) => {
+      if (!node || typeof node !== "object") return;
+
+      if (Array.isArray(node)) {
+        node.forEach((item, idx) => {
+          traverse(item, `${currentPath}[${idx}]`, ctx);
+        });
+        return;
+      }
+
+      // Check if this object itself is a widget/field descriptor
+      const looksLikeWidget =
+        typeof node.widget === "string" ||
+        (typeof node.name === "string" && ("javascript" in node || node.isJavascript === true) && !Array.isArray(node.fields) && !Array.isArray(node.tabs));
+
+      if (looksLikeWidget) {
+        registerWidget(node, { ...ctx, currentPath });
+      }
+
+      // Update context when entering views, schema tabs, or buttons
+      for (const [k, val] of Object.entries(node)) {
+        if (!val || typeof val !== "object") continue;
+        // Skip unrelated metadata/lookup arrays that don't define widgets
+        if (k === "bundleInfo" || k === "properties" || k === "filters" || k === "displayList" || k === "clientscripts") {
+          continue;
+        }
+
+        const nextPath = `${currentPath}.${k}`;
+        let nextCtx = ctx;
+
+        if (/View$/i.test(k) && val.schema) {
+          nextCtx = { ...ctx, viewName: k };
+        } else if (k === "tabs" && Array.isArray(val)) {
+          val.forEach((tab, tIdx) => {
+            if (tab && typeof tab === "object") {
+              const tabCtx = {
+                ...ctx,
+                tabName: typeof tab.name === "string" ? tab.name : `tab_${tIdx}`,
+                tabLabel: (typeof tab.text === "string" && tab.text.trim()) || tab.name || `Tab ${tIdx + 1}`
+              };
+              traverse(tab, `${nextPath}[${tIdx}]`, tabCtx);
+            }
+          });
+          continue;
+        } else if (Array.isArray(node.fields) && k === "fields") {
+          val.forEach((field, fIdx) => {
+            if (field && typeof field === "object") {
+              const fieldCtx = { ...ctx, currentPath: `${nextPath}[${fIdx}]` };
+              registerWidget(field, fieldCtx);
+              // Traverse nested fields/buttons inside widget
+              traverse(field, `${nextPath}[${fIdx}]`, ctx);
+            }
+          });
+          continue;
+        } else if (k === "buttons" && Array.isArray(val)) {
+          val.forEach((btn, bIdx) => {
+            if (btn && typeof btn === "object" && (typeof btn.javascript === "string" || btn.isJavascript === true)) {
+              registerWidget(
+                { ...btn, widget: btn.widget || "button", text: btn.label || btn.text || btn.name },
+                { ...ctx, currentPath: `${nextPath}[${bIdx}]` }
+              );
+              // Keep reference to real button object
+              const last = results[results.length - 1];
+              if (last) last.targetObj = btn;
+            }
+          });
+          continue;
+        }
+
+        traverse(val, nextPath, nextCtx);
+      }
+    };
+
+    traverse(rootObj, path, { viewName: "", tabName: "", tabLabel: "" });
+    return results;
+  },
+
+  /**
+   * Update a specific widget's `javascript` string inside a Template JSON object
+   */
+  updateWidgetScript(rootObj, widgetIdOrPath, newCleanJs, options = {}) {
+    const {
+      lineEndingPreference = "preserve",
+      indentation = 2,
+      originalHadCrLf = true
+    } = options;
+
+    const normalizedScript = this.toSerializedJs(
+      newCleanJs,
+      lineEndingPreference,
+      originalHadCrLf
+    );
+
+    const cloned = JSON.parse(JSON.stringify(rootObj));
+    const widgets = this.findAllTemplateWidgets(cloned);
+    const targetWidget = widgets.find(
+      w => w.id === widgetIdOrPath || w.path === widgetIdOrPath || w.widgetPath === widgetIdOrPath
+    );
+
+    if (!targetWidget) {
+      throw new Error(`Could not locate template widget '${widgetIdOrPath}'`);
+    }
+
+    targetWidget.targetObj.javascript = normalizedScript;
+    if (normalizedScript.trim().length > 0 && targetWidget.targetObj.isJavascript === false) {
+      targetWidget.targetObj.isJavascript = true;
+    }
+
     const indent = typeof indentation === "string" ? indentation : (indentation || 2);
     const updatedJsonString = JSON.stringify(cloned, null, indent);
 

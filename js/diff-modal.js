@@ -17,6 +17,7 @@ export class DiffModal {
   constructor(options = {}) {
     this.container = null;
     this.isOpen = false;
+    this.diffMode = "bundle"; // 'bundle' or 'template'
     this.activeScriptKey = FULL_JSON_KEY;
     this.activeBlockIndex = 0;
     this.viewMode = "split"; // 'split', 'unified', 'edit'
@@ -28,6 +29,13 @@ export class DiffModal {
     this.searchMatchIdx = -1;
     this.expandedRanges = new Set();
     this.currentHunkIndex = 0;
+
+    // Template widget comparison state
+    this.leftWidgets = [];
+    this.rightWidgets = [];
+    this.widgetEntries = [];
+    this.widgetFilterMode = "nonempty"; // 'nonempty', 'diff', 'all'
+    this.widgetSearch = "";
 
     // Working state for both sides (allows merging into Old or New)
     this.hasLeftInput = false;
@@ -41,8 +49,8 @@ export class DiffModal {
     this.rightIndent = 2;
     this.leftBlocks = [];
     this.rightBlocks = [];
-    this.modifiedLeftScripts = new Map();  // scriptKey -> editedReadableText (Old)
-    this.modifiedRightScripts = new Map(); // scriptKey -> editedReadableText (New)
+    this.modifiedLeftScripts = new Map();  // scriptKey/widgetId -> editedReadableText (Old)
+    this.modifiedRightScripts = new Map(); // scriptKey/widgetId -> editedReadableText (New)
     this.mergeHistory = []; // Undo stack
     this.cmModalInstance = null;
     this.modalMonacoInstance = null;
@@ -67,7 +75,7 @@ export class DiffModal {
           <div class="modal-header">
             <div class="header-left">
               <div class="modal-title-group">
-                <span class="modal-badge">Interactive Line-by-Line Merge</span>
+                <span class="modal-badge" id="modalModeBadge">Interactive Line-by-Line Merge</span>
                 <h2 class="modal-title" id="modalTitle">Script Diff &amp; Merge Studio</h2>
               </div>
               <div class="block-selector-wrap" id="blockSelectorWrap">
@@ -176,9 +184,41 @@ export class DiffModal {
             </div>
           </div>
 
-          <!-- Diff Body / Editor Container -->
-          <div class="modal-body" id="modalDiffBody">
-            <!-- Dynamically populated -->
+          <!-- Main Layout: Optional Left Widget Sidebar + Diff / Editor Column -->
+          <div class="modal-main-layout">
+            <!-- Template Widget Navigator Sidebar -->
+            <aside class="modal-widget-sidebar hidden" id="modalWidgetSidebar">
+              <div class="widget-sidebar-header">
+                <div class="widget-sidebar-title-row">
+                  <span class="widget-sidebar-title" id="widgetSidebarTitle">🧩 Template Widgets</span>
+                </div>
+                <div class="widget-filter-pills">
+                  <button class="widget-filter-btn active" data-wfilter="nonempty" title="Widgets containing JavaScript">JS Active</button>
+                  <button class="widget-filter-btn" data-wfilter="diff" title="Only widgets with JS changes">Diffs</button>
+                  <button class="widget-filter-btn" data-wfilter="all" title="Show all widgets including empty JS">All</button>
+                </div>
+                <input type="text" id="widgetSidebarSearch" class="widget-sidebar-search" placeholder="Search widget name / type..." autocomplete="off">
+              </div>
+              <div class="widget-sidebar-list" id="widgetSidebarList"></div>
+            </aside>
+
+            <!-- Primary Diff / Editor Column -->
+            <div class="modal-diff-column">
+              <!-- Active Widget Info Banner (shown in Template mode to clearly identify the widget being diffed) -->
+              <div class="active-widget-banner hidden" id="activeWidgetBanner">
+                <div class="active-widget-details" id="activeWidgetDetails"></div>
+                <div class="active-widget-nav">
+                  <button class="btn-tool btn-widget-nav" id="btnPrevWidget" title="Previous widget">◀ Prev Widget</button>
+                  <span class="widget-pos-counter" id="widgetPosCounter">1 / 1</span>
+                  <button class="btn-tool btn-widget-nav" id="btnNextWidget" title="Next widget">Next Widget ▶</button>
+                </div>
+              </div>
+
+              <!-- Diff Body / Editor Container -->
+              <div class="modal-body" id="modalDiffBody">
+                <!-- Dynamically populated -->
+              </div>
+            </div>
           </div>
 
           <!-- Modal Footer -->
@@ -308,6 +348,22 @@ export class DiffModal {
       if (this.applyMergedChanges("both") !== false) this.close();
     });
 
+    // Template Widget Sidebar Controls
+    el.querySelector("#widgetSidebarSearch")?.addEventListener("input", e => {
+      this.widgetSearch = e.target.value;
+      this.renderWidgetSidebar();
+    });
+    el.querySelectorAll(".widget-filter-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        el.querySelectorAll(".widget-filter-btn").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        this.widgetFilterMode = btn.dataset.wfilter;
+        this.renderWidgetSidebar();
+      });
+    });
+    el.querySelector("#btnPrevWidget")?.addEventListener("click", () => this.stepWidget(-1));
+    el.querySelector("#btnNextWidget")?.addEventListener("click", () => this.stepWidget(1));
+
     // Keyboard shortcuts
     document.addEventListener("keydown", e => {
       if (!this.isOpen) return;
@@ -367,6 +423,9 @@ export class DiffModal {
 
     if (isEdit) {
       this.editorSubMode = this.activeScriptKey === FULL_JSON_KEY ? "json" : "js";
+    } else {
+      this.renderScriptTabs();
+      this.renderWidgetSidebar();
     }
 
     this.renderCurrentScript();
@@ -377,6 +436,7 @@ export class DiffModal {
 
     this.leftJsonObj = leftJsonObj;
     this.rightJsonObj = rightJsonObj;
+    this.diffMode = options.diffMode === "template" ? "template" : "bundle";
     this.hasLeftInput = options.hasLeft !== undefined ? options.hasLeft : Boolean(leftJsonObj);
     this.hasRightInput = options.hasRight !== undefined ? options.hasRight : Boolean(rightJsonObj);
     this.singleSideMode =
@@ -409,12 +469,50 @@ export class DiffModal {
 
     this.leftBlocks = leftJsonObj ? JsonEngine.findAllClientScripts(leftJsonObj) : [];
     this.rightBlocks = rightJsonObj ? JsonEngine.findAllClientScripts(rightJsonObj) : [];
+    this.leftWidgets = leftJsonObj ? JsonEngine.findAllTemplateWidgets(leftJsonObj) : [];
+    this.rightWidgets = rightJsonObj ? JsonEngine.findAllTemplateWidgets(rightJsonObj) : [];
+    this.widgetEntries = this.buildWidgetEntries(this.leftWidgets, this.rightWidgets);
+    this.widgetFilterMode = "nonempty";
+    this.widgetSearch = "";
+
+    const wSearchEl = this.container.querySelector("#widgetSidebarSearch");
+    if (wSearchEl) wSearchEl.value = "";
+    this.container.querySelectorAll(".widget-filter-btn").forEach(b => {
+      b.classList.toggle("active", b.dataset.wfilter === "nonempty");
+    });
 
     this.activeBlockIndex = 0;
-    const hasScripts = this.leftBlocks.length > 0 || this.rightBlocks.length > 0;
-    this.activeScriptKey = options.preferredScript || (hasScripts ? "prescript" : FULL_JSON_KEY);
-    if (this.activeScriptKey !== FULL_JSON_KEY && !hasScripts) {
-      this.activeScriptKey = FULL_JSON_KEY;
+
+    if (this.diffMode === "template") {
+      const preferred = options.preferredScript;
+      const nonEmptyWidgets = this.widgetEntries.filter(
+        w => w.leftWidget?.hasScriptContent || w.rightWidget?.hasScriptContent
+      );
+      if (preferred && (preferred === FULL_JSON_KEY || this.widgetEntries.some(w => w.id === preferred))) {
+        this.activeScriptKey = preferred;
+        // If user clicked an empty widget directly, switch filter to 'all' so it is visible in sidebar
+        const chosen = this.widgetEntries.find(w => w.id === preferred);
+        if (chosen && !chosen.leftWidget?.hasScriptContent && !chosen.rightWidget?.hasScriptContent) {
+          this.widgetFilterMode = "all";
+          this.container.querySelectorAll(".widget-filter-btn").forEach(b => {
+            b.classList.toggle("active", b.dataset.wfilter === "all");
+          });
+        }
+      } else {
+        const firstDiff = nonEmptyWidgets.find(w => (w.leftWidget?.readable || "") !== (w.rightWidget?.readable || ""));
+        this.activeScriptKey = firstDiff?.id || nonEmptyWidgets[0]?.id || this.widgetEntries[0]?.id || FULL_JSON_KEY;
+      }
+    } else {
+      const hasScripts = this.leftBlocks.length > 0 || this.rightBlocks.length > 0;
+      this.activeScriptKey = options.preferredScript || (hasScripts ? "prescript" : FULL_JSON_KEY);
+      if (this.activeScriptKey !== FULL_JSON_KEY && !hasScripts) {
+        this.activeScriptKey = FULL_JSON_KEY;
+      }
+    }
+
+    const modeBadge = this.container.querySelector("#modalModeBadge");
+    if (modeBadge) {
+      modeBadge.textContent = this.diffMode === "template" ? "Template Widget-Wise Diff" : "Interactive Line-by-Line Merge";
     }
 
     this.modifiedLeftScripts.clear();
@@ -430,11 +528,240 @@ export class DiffModal {
     this.updateFooterButtons();
     this.renderBlockSelector();
     this.renderScriptTabs();
+    this.renderWidgetSidebar();
     this.switchViewMode(options.viewMode || "split");
 
     this.container.classList.remove("hidden");
     this.isOpen = true;
     document.body.classList.add("modal-open");
+  }
+
+  buildWidgetEntries(leftWidgets, rightWidgets) {
+    const entries = [];
+    const leftMap = new Map(leftWidgets.map(w => [w.id, w]));
+    const matchedLeft = new Set();
+
+    for (const rw of rightWidgets) {
+      const lw = leftMap.get(rw.id) || null;
+      if (lw) matchedLeft.add(lw.id);
+      entries.push({
+        id: rw.id,
+        leftWidget: lw,
+        rightWidget: rw,
+        widgetName: rw.widgetName,
+        widgetLabel: rw.widgetLabel,
+        widgetType: rw.widgetType,
+        leftType: lw?.widgetType || null,
+        rightType: rw.widgetType,
+        tabLabel: rw.tabLabel || lw?.tabLabel || "",
+        templateName: rw.templateName || lw?.templateName || "",
+        presence: lw ? "both" : "right-only"
+      });
+    }
+
+    for (const lw of leftWidgets) {
+      if (matchedLeft.has(lw.id)) continue;
+      entries.push({
+        id: lw.id,
+        leftWidget: lw,
+        rightWidget: null,
+        widgetName: lw.widgetName,
+        widgetLabel: lw.widgetLabel,
+        widgetType: lw.widgetType,
+        leftType: lw.widgetType,
+        rightType: null,
+        tabLabel: lw.tabLabel || "",
+        templateName: lw.templateName || "",
+        presence: "left-only"
+      });
+    }
+
+    return entries;
+  }
+
+  getFilteredWidgetEntries() {
+    const q = (this.widgetSearch || "").trim().toLowerCase();
+    return this.widgetEntries.filter(entry => {
+      const leftVal = this.modifiedLeftScripts.get(entry.id) ?? (entry.leftWidget?.readable || "");
+      const rightVal = this.modifiedRightScripts.get(entry.id) ?? (entry.rightWidget?.readable || "");
+      const hasContent = Boolean(leftVal.trim() || rightVal.trim());
+      const isDiff = leftVal !== rightVal || entry.presence !== "both";
+
+      if (this.widgetFilterMode === "nonempty" && !hasContent && !isDiff) return false;
+      if (this.widgetFilterMode === "diff" && !isDiff) return false;
+
+      if (q) {
+        const hay = `${entry.widgetLabel} ${entry.widgetName} ${entry.widgetType} ${entry.tabLabel}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  renderWidgetSidebar() {
+    const sidebar = this.container.querySelector("#modalWidgetSidebar");
+    const listEl = this.container.querySelector("#widgetSidebarList");
+    const titleEl = this.container.querySelector("#widgetSidebarTitle");
+    if (!sidebar || !listEl) return;
+
+    if (this.diffMode !== "template") {
+      sidebar.classList.add("hidden");
+      return;
+    }
+
+    sidebar.classList.remove("hidden");
+    const tplName = this.widgetEntries[0]?.templateName;
+    if (titleEl) {
+      titleEl.textContent = tplName ? `🧩 ${tplName}` : "🧩 Template Widgets";
+    }
+
+    const filtered = this.getFilteredWidgetEntries();
+    let html = "";
+
+    // Always put Full JSON entry at top of sidebar
+    const fullIsDiff = this.leftFullJsonText !== this.rightFullJsonText;
+    html += `
+      <button class="widget-nav-item widget-nav-full ${this.activeScriptKey === FULL_JSON_KEY ? "active" : ""}" data-widget-id="${FULL_JSON_KEY}">
+        <div class="widget-nav-top">
+          <span class="widget-nav-label">📄 Full Template JSON</span>
+          <span class="tab-badge ${fullIsDiff ? "badge-diff" : "badge-same"}">${fullIsDiff ? "Diff" : "Same"}</span>
+        </div>
+        <span class="widget-nav-meta">Entire JSON tree comparison</span>
+      </button>
+    `;
+
+    if (filtered.length === 0) {
+      html += `<div class="widget-nav-empty">No matching JS widgets</div>`;
+    } else {
+      for (const entry of filtered) {
+        const leftVal = this.modifiedLeftScripts.get(entry.id) ?? (entry.leftWidget?.readable || "");
+        const rightVal = this.modifiedRightScripts.get(entry.id) ?? (entry.rightWidget?.readable || "");
+        const isDiff = leftVal !== rightVal || entry.presence !== "both";
+        const isMod = this.modifiedLeftScripts.has(entry.id) || this.modifiedRightScripts.has(entry.id);
+
+        let badgeClass = "badge-same";
+        let badgeText = "Same";
+        if (entry.presence === "right-only" && this.hasLeftInput && this.hasRightInput) {
+          badgeClass = "badge-added";
+          badgeText = "+Added";
+        } else if (entry.presence === "left-only" && this.hasLeftInput && this.hasRightInput) {
+          badgeClass = "badge-removed";
+          badgeText = "-Removed";
+        } else if (isDiff) {
+          badgeClass = "badge-diff";
+          badgeText = "Diff";
+        } else if (isMod) {
+          badgeClass = "badge-merged";
+          badgeText = "✓ Merged";
+        } else if (!leftVal.trim() && !rightVal.trim()) {
+          badgeClass = "badge-empty";
+          badgeText = "Empty";
+        }
+
+        html += `
+          <button class="widget-nav-item ${entry.id === this.activeScriptKey ? "active" : ""}" data-widget-id="${this.escapeHtml(entry.id)}" title="${this.escapeHtml(entry.widgetLabel)} (${this.escapeHtml(entry.widgetName)}) — Type: ${this.escapeHtml(entry.widgetType)}">
+            <div class="widget-nav-top">
+              <span class="widget-nav-label">${this.escapeHtml(entry.widgetLabel)}</span>
+              <span class="tab-badge ${badgeClass}">${badgeText}</span>
+            </div>
+            <div class="widget-nav-meta">
+              <span class="widget-type-tag">${this.escapeHtml(entry.widgetType)}</span>
+              <span class="widget-field-name">${this.escapeHtml(entry.widgetName)}</span>
+            </div>
+          </button>
+        `;
+      }
+    }
+
+    listEl.innerHTML = html;
+    listEl.querySelectorAll(".widget-nav-item").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const wid = btn.dataset.widgetId;
+        if (!wid || wid === this.activeScriptKey) return;
+        this.disposeActiveEditors();
+        this.activeScriptKey = wid;
+        this.expandedRanges.clear();
+        if (this.viewMode === "edit") {
+          this.editorSubMode = wid === FULL_JSON_KEY ? "json" : "js";
+        }
+        this.renderScriptTabs();
+        this.renderWidgetSidebar();
+        this.renderCurrentScript();
+      });
+    });
+
+    listEl.querySelector(".widget-nav-item.active")?.scrollIntoView({ block: "nearest" });
+  }
+
+  stepWidget(dir = 1) {
+    if (this.diffMode !== "template") return;
+    const filtered = this.getFilteredWidgetEntries();
+    if (!filtered.length) return;
+    const ids = filtered.map(e => e.id);
+    const curIdx = ids.indexOf(this.activeScriptKey);
+    const nextIdx = curIdx === -1 ? 0 : (curIdx + dir + ids.length) % ids.length;
+    this.disposeActiveEditors();
+    this.activeScriptKey = ids[nextIdx];
+    this.expandedRanges.clear();
+    if (this.viewMode === "edit") {
+      this.editorSubMode = "js";
+    }
+    this.renderScriptTabs();
+    this.renderWidgetSidebar();
+    this.renderCurrentScript();
+  }
+
+  updateActiveWidgetBanner(diff, isFullJson, widgetEntry) {
+    const banner = this.container.querySelector("#activeWidgetBanner");
+    const detailsEl = this.container.querySelector("#activeWidgetDetails");
+    const counterEl = this.container.querySelector("#widgetPosCounter");
+    if (!banner || !detailsEl) return;
+
+    if (this.diffMode !== "template") {
+      banner.classList.add("hidden");
+      return;
+    }
+
+    banner.classList.remove("hidden");
+
+    if (isFullJson || !widgetEntry) {
+      detailsEl.innerHTML = `
+        <span class="awb-icon">📄</span>
+        <span class="awb-title">Comparing Full Template JSON</span>
+        <span class="awb-pill">${diff.stats.totalChanges === 0 ? "100% Identical" : `${diff.stats.totalChanges} changed lines`}</span>
+      `;
+      if (counterEl) counterEl.textContent = `Full JSON`;
+      return;
+    }
+
+    const filtered = this.getFilteredWidgetEntries();
+    const idx = filtered.findIndex(w => w.id === widgetEntry.id);
+    if (counterEl) {
+      counterEl.textContent = idx !== -1 ? `${idx + 1} / ${filtered.length}` : `${filtered.length} widgets`;
+    }
+
+    const typeDisplay =
+      widgetEntry.leftType && widgetEntry.rightType && widgetEntry.leftType !== widgetEntry.rightType
+        ? `${widgetEntry.leftType} ➔ ${widgetEntry.rightType}`
+        : widgetEntry.widgetType;
+
+    let presenceTag = "";
+    if (this.hasLeftInput && this.hasRightInput) {
+      if (widgetEntry.presence === "right-only") {
+        presenceTag = `<span class="awb-badge awb-added">+ Added Widget in Target</span>`;
+      } else if (widgetEntry.presence === "left-only") {
+        presenceTag = `<span class="awb-badge awb-removed">- Removed Widget (Base only)</span>`;
+      }
+    }
+
+    detailsEl.innerHTML = `
+      <span class="awb-prefix">Diffing Widget:</span>
+      <strong class="awb-title">${this.escapeHtml(widgetEntry.widgetLabel)}</strong>
+      <code class="awb-field-code">${this.escapeHtml(widgetEntry.widgetName)}</code>
+      <span class="awb-type-pill">widget: ${this.escapeHtml(typeDisplay)}</span>
+      ${widgetEntry.tabLabel ? `<span class="awb-tab-pill">Tab: ${this.escapeHtml(widgetEntry.tabLabel)}</span>` : ""}
+      ${presenceTag}
+    `;
   }
 
   updateFooterButtons() {
@@ -492,7 +819,7 @@ export class DiffModal {
 
     const maxBlocks = Math.max(this.leftBlocks.length, this.rightBlocks.length);
 
-    if (maxBlocks <= 1) {
+    if (this.diffMode === "template" || maxBlocks <= 1) {
       wrap.style.display = "none";
       return;
     }
@@ -518,6 +845,53 @@ export class DiffModal {
   renderScriptTabs() {
     const tabsBar = this.container.querySelector("#scriptTabsBar");
     tabsBar.innerHTML = "";
+
+    if (this.diffMode === "template") {
+      // Full JSON tab + Active Widget indicator pill (primary widget list lives in #modalWidgetSidebar)
+      const fullTab = document.createElement("button");
+      const fullIsDiff = this.leftFullJsonText !== this.rightFullJsonText;
+      fullTab.className = `script-tab script-tab-fulljson ${this.activeScriptKey === FULL_JSON_KEY ? "active" : ""}`;
+      fullTab.dataset.script = FULL_JSON_KEY;
+      fullTab.innerHTML = `
+        <span class="tab-name">📄 Full Template JSON</span>
+        <span class="tab-badge ${fullIsDiff ? "badge-diff" : "badge-same"}">${fullIsDiff ? "Diff" : "Same"}</span>
+      `;
+      fullTab.addEventListener("click", () => {
+        if (this.activeScriptKey === FULL_JSON_KEY) return;
+        this.disposeActiveEditors();
+        this.activeScriptKey = FULL_JSON_KEY;
+        this.expandedRanges.clear();
+        if (this.viewMode === "edit") this.editorSubMode = "json";
+        this.renderScriptTabs();
+        this.renderWidgetSidebar();
+        this.renderCurrentScript();
+      });
+      tabsBar.appendChild(fullTab);
+
+      if (this.activeScriptKey !== FULL_JSON_KEY) {
+        const entry = this.widgetEntries.find(w => w.id === this.activeScriptKey);
+        if (entry) {
+          const leftVal = this.modifiedLeftScripts.get(entry.id) ?? (entry.leftWidget?.readable || "");
+          const rightVal = this.modifiedRightScripts.get(entry.id) ?? (entry.rightWidget?.readable || "");
+          const isDiff = leftVal !== rightVal || entry.presence !== "both";
+          const isMod = this.modifiedLeftScripts.has(entry.id) || this.modifiedRightScripts.has(entry.id);
+          const badgeHtml = isDiff
+            ? `<span class="tab-badge badge-diff">Diff</span>`
+            : leftVal || rightVal
+            ? `<span class="tab-badge ${isMod ? "badge-merged" : "badge-same"}">${isMod ? "✓ Merged" : "Same"}</span>`
+            : `<span class="tab-badge badge-empty">Empty</span>`;
+
+          const activePill = document.createElement("button");
+          activePill.className = "script-tab active";
+          activePill.innerHTML = `
+            <span class="tab-name">🧩 ${this.escapeHtml(entry.widgetLabel)} (${this.escapeHtml(entry.widgetType)})</span>
+            ${badgeHtml}
+          `;
+          tabsBar.appendChild(activePill);
+        }
+      }
+      return;
+    }
 
     const leftBlock = this.leftBlocks[this.activeBlockIndex] || this.leftBlocks[0];
     const rightBlock = this.rightBlocks[this.activeBlockIndex] || this.rightBlocks[0];
@@ -595,11 +969,30 @@ export class DiffModal {
     if (this.activeScriptKey === FULL_JSON_KEY) {
       return {
         isFullJson: true,
+        isTemplateWidget: false,
+        widgetEntry: null,
         leftText: this.leftFullJsonText || "",
         rightText: this.rightFullJsonText || "",
         hadCrLf: false,
         path: "$ (Full JSON Document)"
       };
+    }
+
+    if (this.diffMode === "template") {
+      const entry = this.widgetEntries.find(w => w.id === this.activeScriptKey) || null;
+      const leftText =
+        this.modifiedLeftScripts.get(this.activeScriptKey) ??
+        (entry?.leftWidget?.readable || "");
+      const rightText =
+        this.modifiedRightScripts.get(this.activeScriptKey) ??
+        (entry?.rightWidget?.readable || "");
+      const hadCrLf =
+        entry?.rightWidget?.hasCrLf ??
+        entry?.leftWidget?.hasCrLf ??
+        true;
+      const path = entry?.rightWidget?.path || entry?.leftWidget?.path || "$.desktopView.schema.tabs";
+
+      return { isFullJson: false, isTemplateWidget: true, widgetEntry: entry, leftText, rightText, hadCrLf, path };
     }
 
     const leftBlock = this.leftBlocks[this.activeBlockIndex] || this.leftBlocks[0];
@@ -620,12 +1013,12 @@ export class DiffModal {
 
     const path = rightBlock?.path || leftBlock?.path || "$.clientscripts";
 
-    return { isFullJson: false, leftText, rightText, hadCrLf, path };
+    return { isFullJson: false, isTemplateWidget: false, widgetEntry: null, leftText, rightText, hadCrLf, path };
   }
 
   renderCurrentScript() {
     const body = this.container.querySelector("#modalDiffBody");
-    const { isFullJson, leftText, rightText, hadCrLf, path } = this.getCurrentScripts();
+    const { isFullJson, widgetEntry, leftText, rightText, hadCrLf, path } = this.getCurrentScripts();
 
     const diff = DiffEngine.computeDiff(leftText, rightText, {
       ignoreWhitespace: this.ignoreWhitespace
@@ -633,7 +1026,8 @@ export class DiffModal {
     this.currentDiff = diff;
     this.currentHunkIndex = 0;
 
-    this.updateStatusInfo(diff, path, hadCrLf, isFullJson);
+    this.updateActiveWidgetBanner(diff, isFullJson, widgetEntry);
+    this.updateStatusInfo(diff, path, hadCrLf, isFullJson, widgetEntry);
 
     // Update toolbar button labels for Full JSON vs JS script
     const fmtBtn = this.container.querySelector("#btnFormatJs");
@@ -649,7 +1043,7 @@ export class DiffModal {
     }
 
     if (this.viewMode === "split") {
-      this.renderSplitView(body, diff, leftText, rightText, isFullJson);
+      this.renderSplitView(body, diff, leftText, rightText, isFullJson, widgetEntry);
     } else if (this.viewMode === "unified") {
       this.renderUnifiedView(body, diff, isFullJson);
     } else if (this.viewMode === "edit") {
@@ -661,7 +1055,7 @@ export class DiffModal {
     }
   }
 
-  updateStatusInfo(diff, path, hadCrLf, isFullJson = false) {
+  updateStatusInfo(diff, path, hadCrLf, isFullJson = false, widgetEntry = null) {
     const hunkStatus = this.container.querySelector("#hunkStatus");
     const footerPath = this.container.querySelector("#footerScriptPath");
     const footerStats = this.container.querySelector("#footerDiffStats");
@@ -678,7 +1072,13 @@ export class DiffModal {
       completionBadge.textContent = `${changes} differences to merge`;
     }
 
-    footerPath.textContent = isFullJson ? "Path: $ (Entire JSON Document)" : `Path: ${path}.${this.activeScriptKey}`;
+    if (isFullJson) {
+      footerPath.textContent = "Path: $ (Entire JSON Document)";
+    } else if (widgetEntry) {
+      footerPath.textContent = `Path: ${path} [${widgetEntry.widgetType}: ${widgetEntry.widgetName}]`;
+    } else {
+      footerPath.textContent = `Path: ${path}.${this.activeScriptKey}`;
+    }
     footerStats.innerHTML = `<span class="diff-add">+${diff.stats.addedLines}</span> <span class="diff-del">-${diff.stats.deletedLines}</span> <span class="diff-mod">~${diff.stats.modifiedLines}</span>`;
   }
 
@@ -747,12 +1147,23 @@ export class DiffModal {
   /**
    * Side-by-Side Split View with Line-by-Line Merging Controls
    */
-  renderSplitView(container, diff, leftText, rightText, isFullJson = false) {
-    const leftVal = isFullJson ? Validator.validateJson(leftText) : Validator.validateJs(leftText);
-    const rightVal = isFullJson ? Validator.validateJson(rightText) : Validator.validateJs(rightText);
+  renderSplitView(container, diff, leftText, rightText, isFullJson = false, widgetEntry = null) {
+    const jsValOpts = { allowUrlEncodedPlus: this.diffMode === "template" };
+    const leftVal = isFullJson ? Validator.validateJson(leftText) : Validator.validateJs(leftText, jsValOpts);
+    const rightVal = isFullJson ? Validator.validateJson(rightText) : Validator.validateJs(rightText, jsValOpts);
     const valLabel = isFullJson ? "JSON" : "JS";
-    const leftPaneTitle = this.leftTitleLabel || (isFullJson ? "Base / Original JSON" : "Old / Base JSON Script");
-    const rightPaneTitle = this.rightTitleLabel || (isFullJson ? "Target / Modified JSON" : "New / Updated JSON Script");
+    const defaultLeftTitle = isFullJson
+      ? "Base / Original JSON"
+      : widgetEntry
+      ? `Base: ${widgetEntry.widgetLabel} (${widgetEntry.widgetName})`
+      : "Old / Base JSON Script";
+    const defaultRightTitle = isFullJson
+      ? "Target / Modified JSON"
+      : widgetEntry
+      ? `Target: ${widgetEntry.widgetLabel} (${widgetEntry.widgetName})`
+      : "New / Updated JSON Script";
+    const leftPaneTitle = this.leftTitleLabel || defaultLeftTitle;
+    const rightPaneTitle = this.rightTitleLabel || defaultRightTitle;
     const items = this.buildVisibleItems(diff.alignedRows);
 
     container.innerHTML = `
@@ -947,6 +1358,7 @@ export class DiffModal {
     }
 
     this.renderScriptTabs();
+    this.renderWidgetSidebar();
     this.renderCurrentScript();
 
     const desc =
@@ -985,6 +1397,7 @@ export class DiffModal {
     }
 
     this.renderScriptTabs();
+    this.renderWidgetSidebar();
     this.renderCurrentScript();
 
     this.showToast("🎉 Merged ALL changed lines into Old version!");
@@ -1004,6 +1417,7 @@ export class DiffModal {
     }
 
     this.renderScriptTabs();
+    this.renderWidgetSidebar();
     this.renderCurrentScript();
 
     this.showToast("↺ Undid last merge step");
@@ -1023,9 +1437,14 @@ export class DiffModal {
     this.expandedRanges.clear();
 
     this.renderScriptTabs();
+    this.renderWidgetSidebar();
     this.renderCurrentScript();
 
-    const label = this.activeScriptKey === FULL_JSON_KEY ? "Full JSON" : this.activeScriptKey;
+    let label = this.activeScriptKey === FULL_JSON_KEY ? "Full JSON" : this.activeScriptKey;
+    if (this.diffMode === "template" && this.activeScriptKey !== FULL_JSON_KEY) {
+      const entry = this.widgetEntries.find(w => w.id === this.activeScriptKey);
+      if (entry) label = `${entry.widgetLabel} (${entry.widgetName})`;
+    }
     this.showToast(`↺ Reset ${label} to initial JSON state`);
   }
 
@@ -1033,11 +1452,14 @@ export class DiffModal {
     try {
       this.leftJsonObj = JSON.parse(this.leftFullJsonText);
       this.leftBlocks = JsonEngine.findAllClientScripts(this.leftJsonObj);
+      this.leftWidgets = JsonEngine.findAllTemplateWidgets(this.leftJsonObj);
     } catch (e) {}
     try {
       this.rightJsonObj = JSON.parse(this.rightFullJsonText);
       this.rightBlocks = JsonEngine.findAllClientScripts(this.rightJsonObj);
+      this.rightWidgets = JsonEngine.findAllTemplateWidgets(this.rightJsonObj);
     } catch (e) {}
+    this.widgetEntries = this.buildWidgetEntries(this.leftWidgets, this.rightWidgets);
   }
 
   renderUnifiedView(container, diff, isFullJson = false) {
@@ -1190,7 +1612,9 @@ export class DiffModal {
     this.disposeActiveEditors();
 
     const isFullTab = this.activeScriptKey === FULL_JSON_KEY;
-    const hasAnyScripts = this.leftBlocks.length > 0 || this.rightBlocks.length > 0;
+    const hasAnyScripts = this.diffMode === "template"
+      ? this.widgetEntries.length > 0
+      : this.leftBlocks.length > 0 || this.rightBlocks.length > 0;
     if (isFullTab && this.editorSubMode === "js") {
       this.editorSubMode = "json";
     }
@@ -1200,7 +1624,21 @@ export class DiffModal {
       ? editingLeftSide ? leftText : rightText
       : editingLeftSide ? this.leftFullJsonText : this.rightFullJsonText;
 
-    const scriptTabLabel = isFullTab ? (hasAnyScripts ? "JavaScript Script Editor" : "No Clientscripts") : `JavaScript (${this.activeScriptKey})`;
+    let activeWidgetDisplay = this.activeScriptKey;
+    if (this.diffMode === "template" && !isFullTab) {
+      const entry = this.widgetEntries.find(w => w.id === this.activeScriptKey);
+      if (entry) activeWidgetDisplay = `${entry.widgetLabel} (${entry.widgetName})`;
+    }
+    const scriptTabLabel = isFullTab
+      ? hasAnyScripts
+        ? this.diffMode === "template"
+          ? "Widget JavaScript Editor"
+          : "JavaScript Script Editor"
+        : this.diffMode === "template"
+        ? "No JS Widgets"
+        : "No Clientscripts"
+      : `JavaScript (${activeWidgetDisplay})`;
+    const jsonTabLabel = this.diffMode === "template" ? "Full Template JSON Editor" : "Full JSON Bundle Editor";
 
     container.innerHTML = `
       <div class="live-ide-container">
@@ -1217,7 +1655,7 @@ export class DiffModal {
                 ${this.escapeHtml(scriptTabLabel)}
               </button>` : ""}
               <button class="editor-type-btn ${!isJsMode ? "active" : ""}" id="btnEditJsonMode">
-                Full JSON Bundle Editor
+                ${this.escapeHtml(jsonTabLabel)}
               </button>
             </div>
             <div class="editor-val-badge val-ok" id="editorValBadge" title="Click to view syntax diagnostics">
@@ -1274,7 +1712,7 @@ export class DiffModal {
         } else {
           this.modifiedRightScripts.set(this.activeScriptKey, val);
         }
-        const diag = Validator.validateJs(val);
+        const diag = Validator.validateJs(val, { allowUrlEncodedPlus: this.diffMode === "template" });
         this.updateEditorDiagnostics(diag);
       } else {
         this.fullJsonModified = true;
@@ -1288,10 +1726,14 @@ export class DiffModal {
           if (editingLeftSide) {
             this.leftJsonObj = parsed;
             this.leftBlocks = JsonEngine.findAllClientScripts(parsed);
+            this.leftWidgets = JsonEngine.findAllTemplateWidgets(parsed);
           } else {
             this.rightJsonObj = parsed;
             this.rightBlocks = JsonEngine.findAllClientScripts(parsed);
+            this.rightWidgets = JsonEngine.findAllTemplateWidgets(parsed);
           }
+          this.widgetEntries = this.buildWidgetEntries(this.leftWidgets, this.rightWidgets);
+          this.renderWidgetSidebar();
         } catch (e) {}
         const diag = Validator.validateJson(val);
         this.updateEditorDiagnostics(diag);
@@ -1430,12 +1872,19 @@ export class DiffModal {
     // Switch between JS mode and JSON mode
     container.querySelector("#btnEditJsMode")?.addEventListener("click", () => {
       if (this.activeScriptKey === FULL_JSON_KEY) {
-        const block = this.rightBlocks[0] || this.leftBlocks[0];
-        const firstKey = block ? Object.keys(block.scripts).find(k => block.scripts[k].exists) : null;
-        if (firstKey) this.activeScriptKey = firstKey;
+        if (this.diffMode === "template") {
+          const nonEmpty = this.widgetEntries.filter(w => w.leftWidget?.hasScriptContent || w.rightWidget?.hasScriptContent);
+          const pick = nonEmpty[0]?.id || this.widgetEntries[0]?.id;
+          if (pick) this.activeScriptKey = pick;
+        } else {
+          const block = this.rightBlocks[0] || this.leftBlocks[0];
+          const firstKey = block ? Object.keys(block.scripts).find(k => block.scripts[k].exists) : null;
+          if (firstKey) this.activeScriptKey = firstKey;
+        }
       }
       this.editorSubMode = "js";
       this.renderScriptTabs();
+      this.renderWidgetSidebar();
       this.renderCurrentScript();
     });
 
@@ -1548,9 +1997,12 @@ export class DiffModal {
       try { formattedRight = JSON.stringify(JSON.parse(rightText), null, 2); } catch (e) {}
       this.leftFullJsonText = formattedLeft;
       this.rightFullJsonText = formattedRight;
+      this.fullJsonModified = true;
+      this.syncParsedObjectsFromFullJson();
       this.renderScriptTabs();
+      this.renderWidgetSidebar();
       this.renderCurrentScript();
-      this.showToast("✨ Formatted both JSON bundles cleanly!");
+      this.showToast(`✨ Formatted both ${this.diffMode === "template" ? "Template" : "JSON"} documents cleanly!`);
       return;
     }
 
@@ -1561,17 +2013,24 @@ export class DiffModal {
     this.modifiedRightScripts.set(this.activeScriptKey, formattedRight);
 
     this.renderScriptTabs();
+    this.renderWidgetSidebar();
     this.renderCurrentScript();
 
-    this.showToast(`✨ Formatted ${this.activeScriptKey} on both sides with clean 4-space indentation!`);
+    let fmtLabel = this.activeScriptKey;
+    if (this.diffMode === "template") {
+      const entry = this.widgetEntries.find(w => w.id === this.activeScriptKey);
+      if (entry) fmtLabel = `${entry.widgetLabel} (${entry.widgetName})`;
+    }
+    this.showToast(`✨ Formatted ${fmtLabel} on both sides with clean 4-space indentation!`);
   }
 
   copyCleanJs() {
-    const { isFullJson, leftText, rightText } = this.getCurrentScripts();
+    const { isFullJson, widgetEntry, leftText, rightText } = this.getCurrentScripts();
     const toCopy = this.singleSideMode === "right" ? rightText : leftText;
+    const copyLabel = widgetEntry ? `${widgetEntry.widgetLabel} (${widgetEntry.widgetName})` : this.activeScriptKey;
     navigator.clipboard.writeText(toCopy).then(() => {
       this.showToast(
-        isFullJson ? "📋 Copied JSON document to clipboard!" : `📋 Copied merged readable ${this.activeScriptKey} to clipboard!`
+        isFullJson ? "📋 Copied JSON document to clipboard!" : `📋 Copied merged readable ${copyLabel} to clipboard!`
       );
     });
   }
@@ -1619,56 +2078,113 @@ export class DiffModal {
       }
     }
 
-    // 2. Also apply any per-script edits made in JS script tabs
+    // 2. Also apply any per-script / per-widget edits made in JS tabs
     const modifiedScriptKeys = new Set([
       ...this.modifiedLeftScripts.keys(),
       ...this.modifiedRightScripts.keys()
     ]);
 
+    const skippedMissingWidgets = [];
+
     if (modifiedScriptKeys.size > 0) {
-      const leftBlock = this.leftBlocks[this.activeBlockIndex] || this.leftBlocks[0];
-      const rightBlock = this.rightBlocks[this.activeBlockIndex] || this.rightBlocks[0];
+      if (this.diffMode === "template") {
+        for (const widgetId of modifiedScriptKeys) {
+          const entry = this.widgetEntries.find(w => w.id === widgetId);
+          const widgetLabel = entry ? `${entry.widgetLabel} (${entry.widgetName})` : widgetId;
+          const mergedCleanJs =
+            this.singleSideMode === "right"
+              ? this.modifiedRightScripts.get(widgetId) ?? this.modifiedLeftScripts.get(widgetId) ?? (entry?.rightWidget?.readable || "")
+              : this.modifiedLeftScripts.get(widgetId) ?? this.modifiedRightScripts.get(widgetId) ?? (entry?.leftWidget?.readable || "");
 
-      for (const scriptKey of modifiedScriptKeys) {
-        const mergedCleanJs =
-          this.modifiedLeftScripts.get(scriptKey) ??
-          this.modifiedRightScripts.get(scriptKey) ??
-          (leftBlock?.scripts?.[scriptKey]?.readable || "");
+          if (mergedCleanJs && mergedCleanJs.trim()) {
+            const diag = Validator.validateJs(mergedCleanJs, { allowUrlEncodedPlus: true });
+            if (!diag.valid) {
+              const proceed = window.confirm(
+                `⚠️ JavaScript Syntax Alert:\n` +
+                `Widget '${widgetLabel}' contains a syntax error at Line ${diag.line || 1}, Col ${diag.column || 1} (${diag.errorTitle || "Syntax Error"}):\n` +
+                `"${diag.message}"\n\n` +
+                `How to fix: ${diag.fixSuggestion || "Correct the syntax at the highlighted line."}\n\n` +
+                `Saving broken code may cause runtime failures in production. Do you want to apply anyway?`
+              );
+              if (!proceed) return false;
+            }
+          }
 
-        if (mergedCleanJs && mergedCleanJs.trim()) {
-          const diag = Validator.validateJs(mergedCleanJs);
-          if (!diag.valid) {
-            const proceed = window.confirm(
-              `⚠️ JavaScript Syntax Alert:\n` +
-              `Script '${scriptKey}' contains a syntax error at Line ${diag.line || 1}, Col ${diag.column || 1} (${diag.errorTitle || "Syntax Error"}):\n` +
-              `"${diag.message}"\n\n` +
-              `How to fix: ${diag.fixSuggestion || "Correct the syntax at the highlighted line."}\n\n` +
-              `Saving broken code may cause runtime failures in production. Do you want to apply anyway?`
-            );
-            if (!proceed) return false;
+          if ((target === "old" || target === "both") && baseObj) {
+            if (entry?.leftWidget) {
+              const originalHadCrLf = entry.leftWidget.hasCrLf ?? true;
+              const res = JsonEngine.updateWidgetScript(baseObj, entry.leftWidget.widgetPath || widgetId, mergedCleanJs, {
+                lineEndingPreference: this.lineEndingPreference,
+                indentation: this.leftIndent || 2,
+                originalHadCrLf
+              });
+              baseObj = res.updatedObj;
+              baseRawText = res.updatedJsonString;
+            } else {
+              skippedMissingWidgets.push(`${widgetLabel} (not in Base JSON)`);
+            }
+          }
+
+          if ((target === "new" || target === "both") && targetObj) {
+            if (entry?.rightWidget) {
+              const originalHadCrLf = entry.rightWidget.hasCrLf ?? true;
+              const res = JsonEngine.updateWidgetScript(targetObj, entry.rightWidget.widgetPath || widgetId, mergedCleanJs, {
+                lineEndingPreference: this.lineEndingPreference,
+                indentation: this.rightIndent || 2,
+                originalHadCrLf
+              });
+              targetObj = res.updatedObj;
+              targetRawText = res.updatedJsonString;
+            } else {
+              skippedMissingWidgets.push(`${widgetLabel} (not in Target JSON)`);
+            }
           }
         }
+      } else {
+        const leftBlock = this.leftBlocks[this.activeBlockIndex] || this.leftBlocks[0];
+        const rightBlock = this.rightBlocks[this.activeBlockIndex] || this.rightBlocks[0];
 
-        if ((target === "old" || target === "both") && baseObj && leftBlock) {
-          const originalHadCrLf = leftBlock.scripts[scriptKey]?.hasCrLf ?? true;
-          const res = JsonEngine.updateScript(baseObj, leftBlock.path, scriptKey, mergedCleanJs, {
-            lineEndingPreference: this.lineEndingPreference,
-            indentation: this.leftIndent || 2,
-            originalHadCrLf
-          });
-          baseObj = res.updatedObj;
-          baseRawText = res.updatedJsonString;
-        }
+        for (const scriptKey of modifiedScriptKeys) {
+          const mergedCleanJs =
+            this.singleSideMode === "right"
+              ? this.modifiedRightScripts.get(scriptKey) ?? this.modifiedLeftScripts.get(scriptKey) ?? (rightBlock?.scripts?.[scriptKey]?.readable || "")
+              : this.modifiedLeftScripts.get(scriptKey) ?? this.modifiedRightScripts.get(scriptKey) ?? (leftBlock?.scripts?.[scriptKey]?.readable || "");
 
-        if ((target === "new" || target === "both") && targetObj && rightBlock) {
-          const originalHadCrLf = rightBlock.scripts[scriptKey]?.hasCrLf ?? true;
-          const res = JsonEngine.updateScript(targetObj, rightBlock.path, scriptKey, mergedCleanJs, {
-            lineEndingPreference: this.lineEndingPreference,
-            indentation: this.rightIndent || 2,
-            originalHadCrLf
-          });
-          targetObj = res.updatedObj;
-          targetRawText = res.updatedJsonString;
+          if (mergedCleanJs && mergedCleanJs.trim()) {
+            const diag = Validator.validateJs(mergedCleanJs);
+            if (!diag.valid) {
+              const proceed = window.confirm(
+                `⚠️ JavaScript Syntax Alert:\n` +
+                `Script '${scriptKey}' contains a syntax error at Line ${diag.line || 1}, Col ${diag.column || 1} (${diag.errorTitle || "Syntax Error"}):\n` +
+                `"${diag.message}"\n\n` +
+                `How to fix: ${diag.fixSuggestion || "Correct the syntax at the highlighted line."}\n\n` +
+                `Saving broken code may cause runtime failures in production. Do you want to apply anyway?`
+              );
+              if (!proceed) return false;
+            }
+          }
+
+          if ((target === "old" || target === "both") && baseObj && leftBlock) {
+            const originalHadCrLf = leftBlock.scripts[scriptKey]?.hasCrLf ?? true;
+            const res = JsonEngine.updateScript(baseObj, leftBlock.path, scriptKey, mergedCleanJs, {
+              lineEndingPreference: this.lineEndingPreference,
+              indentation: this.leftIndent || 2,
+              originalHadCrLf
+            });
+            baseObj = res.updatedObj;
+            baseRawText = res.updatedJsonString;
+          }
+
+          if ((target === "new" || target === "both") && targetObj && rightBlock) {
+            const originalHadCrLf = rightBlock.scripts[scriptKey]?.hasCrLf ?? true;
+            const res = JsonEngine.updateScript(targetObj, rightBlock.path, scriptKey, mergedCleanJs, {
+              lineEndingPreference: this.lineEndingPreference,
+              indentation: this.rightIndent || 2,
+              originalHadCrLf
+            });
+            targetObj = res.updatedObj;
+            targetRawText = res.updatedJsonString;
+          }
         }
       }
     }
@@ -1681,7 +2197,11 @@ export class DiffModal {
     });
 
     const targetLabel = target === "both" ? "both Base & Target JSONs" : target === "old" ? "Base (Old) JSON" : "Target (New) JSON";
-    this.showToast(`💾 Applied changes to ${targetLabel}!`);
+    if (skippedMissingWidgets.length > 0) {
+      this.showToast(`💾 Applied to ${targetLabel}. Skipped missing widget(s): ${skippedMissingWidgets.slice(0, 2).join(", ")} (use Full JSON tab to add fields).`);
+    } else {
+      this.showToast(`💾 Applied changes to ${targetLabel}!`);
+    }
     return true;
   }
 
@@ -1723,7 +2243,8 @@ export class DiffModal {
 
     if (diag.valid) {
       badge.className = "editor-val-badge val-ok";
-      badge.innerHTML = `✓ Valid ${this.editorSubMode === "js" ? "JavaScript" : "JSON"} (0 errors)`;
+      const extraHint = diag.hasUrlEncodedPlus ? " • %2B OK" : "";
+      badge.innerHTML = `✓ Valid ${this.editorSubMode === "js" ? "JavaScript" : "JSON"} (0 errors${extraHint})`;
       drawer.classList.add("hidden");
       drawer.innerHTML = "";
     } else {

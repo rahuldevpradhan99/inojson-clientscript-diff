@@ -738,23 +738,30 @@ export const Validator = {
       };
     }
 
+    const allowUrlEncodedPlus = Boolean(options.allowUrlEncodedPlus);
+    const hasUrlEncodedPlus = /%2B/i.test(jsCode);
+    // Platform templates sometimes serialize '+' inside dynamic script strings as '%2B' (3 chars -> ' + ' 3 chars preserves line/col)
+    const codeToParse = allowUrlEncodedPlus && hasUrlEncodedPlus ? jsCode.replace(/%2B/gi, " + ") : jsCode;
+    const acornOpts = { ...options };
+    delete acornOpts.allowUrlEncodedPlus;
+
     const lines = jsCode.split(/\r?\n/);
 
     // 1. First run Bracket/Brace Stack Analyzer for precise unclosed bracket detection
-    const bracketCheck = this.scanBrackets(jsCode);
+    const bracketCheck = this.scanBrackets(codeToParse);
 
     // 2. Run Acorn (or fallback new Function) for full AST syntax checking
     const acornInstance = this.getAcornInstance();
 
     if (acornInstance) {
       try {
-        acornInstance.parse(jsCode, {
+        acornInstance.parse(codeToParse, {
           ecmaVersion: "latest",
           locations: true,
           allowReturnOutsideFunction: true,
           allowAwaitOutsideFunction: true,
           allowImportExportEverywhere: true,
-          ...options
+          ...acornOpts
         });
 
         // Even if Acorn passed (or had no statement after unclosed bracket), verify bracket check
@@ -777,6 +784,7 @@ export const Validator = {
         return {
           valid: true,
           isEmpty: false,
+          hasUrlEncodedPlus: allowUrlEncodedPlus && hasUrlEncodedPlus,
           errorTitle: null,
           message: null,
           line: null,
@@ -793,7 +801,7 @@ export const Validator = {
       // Fallback if Acorn is not yet loaded: use new Function with bracket analysis
       try {
         // Wrap in function to allow top-level return statements (standard in low-code clientscripts)
-        new Function(`return (function(){ ${jsCode} \n});`)();
+        new Function(`return (function(){ ${codeToParse} \n});`)();
 
         if (bracketCheck && bracketCheck.error) {
           const snippet = this.buildCodeSnippet(lines, bracketCheck.line, bracketCheck.column);
@@ -814,6 +822,7 @@ export const Validator = {
         return {
           valid: true,
           isEmpty: false,
+          hasUrlEncodedPlus: allowUrlEncodedPlus && hasUrlEncodedPlus,
           errorTitle: null,
           message: null,
           line: null,
@@ -1153,42 +1162,84 @@ export const Validator = {
   },
 
   /**
-   * Validate both the JSON structure and all embedded clientscripts
-   * inside the JSON bundle.
+   * Validate both the JSON structure and all embedded scripts
+   * (supports both Bundle clientscripts and Template widget JavaScript).
    *
    * @param {string} jsonStr - Raw JSON text
    * @param {Object} JsonEngineRef - Reference to JsonEngine
-   * @returns {Object} Comprehensive bundle diagnostic
+   * @param {string} mode - 'auto', 'bundle', or 'template'
+   * @returns {Object} Comprehensive diagnostic report
    */
-  validateBundle(jsonStr, JsonEngineRef) {
+  validateBundle(jsonStr, JsonEngineRef, mode = "auto") {
     const jsonDiag = this.validateJson(jsonStr);
     if (!jsonDiag.valid) {
       return {
         jsonValid: false,
         jsonDiag,
         scriptsChecked: 0,
+        widgetsChecked: 0,
+        detectedType: "json",
         scriptErrors: []
       };
     }
 
-    // JSON is syntactically valid! Now check embedded client scripts.
+    // JSON is syntactically valid! Now check embedded scripts (Bundle and/or Template widgets).
     const rootObj = jsonDiag.data;
     const scriptErrors = [];
     let scriptsChecked = 0;
+    let widgetsChecked = 0;
+    let detectedType = "json";
 
-    if (JsonEngineRef && typeof JsonEngineRef.findAllClientScripts === "function") {
-      const blocks = JsonEngineRef.findAllClientScripts(rootObj);
-      for (const block of blocks) {
-        for (const [key, scriptObj] of Object.entries(block.scripts)) {
-          if (!scriptObj.exists || !scriptObj.readable.trim()) continue;
-          scriptsChecked++;
+    if (JsonEngineRef) {
+      const detected =
+        typeof JsonEngineRef.detectDocumentType === "function"
+          ? JsonEngineRef.detectDocumentType(rootObj)
+          : {
+              type: "bundle",
+              bundleBlocks: JsonEngineRef.findAllClientScripts ? JsonEngineRef.findAllClientScripts(rootObj) : [],
+              templateWidgets: []
+            };
 
-          const jsDiag = this.validateJs(scriptObj.readable);
+      detectedType = detected.type;
+      const checkBundles = mode === "bundle" || (mode === "auto" && detected.hasBundle);
+      const checkTemplates = mode === "template" || (mode === "auto" && detected.hasTemplate);
+
+      if (checkBundles) {
+        for (const block of detected.bundleBlocks) {
+          for (const [key, scriptObj] of Object.entries(block.scripts)) {
+            if (!scriptObj.exists || !scriptObj.readable.trim()) continue;
+            scriptsChecked++;
+
+            const jsDiag = this.validateJs(scriptObj.readable);
+            if (!jsDiag.valid) {
+              scriptErrors.push({
+                kind: "bundle",
+                path: block.path,
+                scriptKey: key,
+                crlf: scriptObj.hasCrLf,
+                diagnostic: jsDiag
+              });
+            }
+          }
+        }
+      }
+
+      if (checkTemplates && Array.isArray(detected.templateWidgets)) {
+        for (const w of detected.templateWidgets) {
+          if (!w.hasScriptContent) continue;
+          widgetsChecked++;
+
+          const jsDiag = this.validateJs(w.readable, { allowUrlEncodedPlus: true });
           if (!jsDiag.valid) {
             scriptErrors.push({
-              path: block.path,
-              scriptKey: key,
-              crlf: scriptObj.hasCrLf,
+              kind: "template",
+              path: w.path,
+              scriptKey: w.id,
+              widgetName: w.widgetName,
+              widgetLabel: w.widgetLabel,
+              widgetType: w.widgetType,
+              tabLabel: w.tabLabel,
+              crlf: w.hasCrLf,
               diagnostic: jsDiag
             });
           }
@@ -1199,7 +1250,9 @@ export const Validator = {
     return {
       jsonValid: true,
       jsonDiag,
+      detectedType,
       scriptsChecked,
+      widgetsChecked,
       hasScriptErrors: scriptErrors.length > 0,
       scriptErrors
     };

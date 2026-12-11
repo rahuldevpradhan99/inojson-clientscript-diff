@@ -5,7 +5,12 @@
 import { JsonEngine } from "../js/json-engine.js";
 import { DiffEngine } from "../js/diff-engine.js";
 import { JsBeautifier } from "../js/js-beautifier.js";
-import { SAMPLE_BASE_JSON, SAMPLE_TARGET_JSON } from "../js/sample-data.js";
+import {
+  SAMPLE_BASE_JSON,
+  SAMPLE_TARGET_JSON,
+  SAMPLE_BASE_TEMPLATE_JSON,
+  SAMPLE_TARGET_TEMPLATE_JSON
+} from "../js/sample-data.js";
 
 let passed = 0;
 let failed = 0;
@@ -305,6 +310,113 @@ for (const row of largeDiff.alignedRows.filter(r => r.type !== "equal").reverse(
   mergedLeft = DiffEngine.mergeLine(mergedLeft, rightFull, row, "to-left").textLeft;
 }
 assert(mergedLeft === rightFull, "Sequential Full JSON line merges produce exact match");
+
+// 9. Template Document Detection, Widget Extraction, %2B Validation & Round-Trip Updating
+console.log("\n[9] Testing Template Mode (Widget-wise Diff & Validation):");
+
+const tplDetBase = JsonEngine.detectDocumentType(SAMPLE_BASE_TEMPLATE_JSON);
+assert(tplDetBase.type === "template", `Detects SAMPLE_BASE_TEMPLATE_JSON as 'template' (got: ${tplDetBase.type})`);
+assert(tplDetBase.hasTemplate === true && tplDetBase.hasBundle === false, "Template flags set accurately");
+
+const bundleDetBase = JsonEngine.detectDocumentType(SAMPLE_BASE_JSON);
+assert(bundleDetBase.type === "bundle", `Detects SAMPLE_BASE_JSON as 'bundle' (got: ${bundleDetBase.type})`);
+assert(bundleDetBase.hasBundle === true && bundleDetBase.hasTemplate === false, "Bundle flags set accurately");
+
+const baseWidgets = JsonEngine.findAllTemplateWidgets(SAMPLE_BASE_TEMPLATE_JSON);
+const targetWidgets = JsonEngine.findAllTemplateWidgets(SAMPLE_TARGET_TEMPLATE_JSON);
+assert(baseWidgets.length === 4, `Extracted 4 widgets from Base template (got: ${baseWidgets.length})`);
+assert(targetWidgets.length === 5, `Extracted 5 widgets from Target template (got: ${targetWidgets.length})`);
+
+const actionPlanBase = baseWidgets.find(w => w.widgetName === "action_plan");
+const actionPlanTarget = targetWidgets.find(w => w.widgetName === "action_plan");
+assert(
+  actionPlanBase &&
+    actionPlanBase.widgetLabel === "Action Plan" &&
+    actionPlanBase.widgetType === "radio" &&
+    actionPlanBase.tabLabel === "Case Details" &&
+    actionPlanBase.hasCrLf === true &&
+    actionPlanBase.hasScriptContent === true,
+  "Extracted rich widget metadata (label, type, tabLabel, CRLF) cleanly"
+);
+
+assert(
+  actionPlanBase.readable !== actionPlanTarget.readable,
+  "Widget JS diff detected for 'action_plan' between Base and Target templates"
+);
+
+const claimBase = baseWidgets.find(w => w.widgetName === "claim_id");
+const claimTarget = targetWidgets.find(w => w.widgetName === "claim_id");
+assert(
+  claimBase && claimTarget && claimBase.readable === claimTarget.readable,
+  "Identical widget ('claim_id') detected as matching across templates"
+);
+
+const addedWidget = targetWidgets.find(w => w.widgetName === "able_to_determine_event_date");
+assert(
+  addedWidget && !baseWidgets.some(w => w.id === addedWidget.id),
+  "Detected Target-only added widget by stable widget ID"
+);
+
+// Test %2B URL-encoded plus handling inside Template widget JS
+const templateEncodedJs = [
+  "function main() {",
+  "  const code = \"result = 42;\";",
+  "  const fn = new Function('model', 'var result = null; ' %2B `${code}` %2B '; return result');",
+  "  return fn;",
+  "}"
+].join("\n");
+const valEncoded = Validator.validateJs(templateEncodedJs, { allowUrlEncodedPlus: true });
+assert(valEncoded.valid === true, "Treats %2B inside Template JS as valid URL-encoded concatenation");
+assert(valEncoded.hasUrlEncodedPlus === true, "Flags hasUrlEncodedPlus notice for diagnostics UI");
+
+const brokenEncodedJs = [
+  "function main() {",
+  "  const fn = new Function('a', 'x' %2B 'y');",
+  "  const bad = ;",
+  "}"
+].join("\n");
+const valBrokenEncoded = Validator.validateJs(brokenEncodedJs, { allowUrlEncodedPlus: true });
+assert(valBrokenEncoded.valid === false, "Still detects real syntax errors in scripts containing %2B");
+assert(valBrokenEncoded.line === 3, `Pinpoints real syntax error on line 3 despite %2B on line 2 (got: ${valBrokenEncoded.line})`);
+
+// Test Validator.validateBundle in Template mode
+const brokenTemplateDoc = JSON.parse(JSON.stringify(SAMPLE_BASE_TEMPLATE_JSON));
+brokenTemplateDoc.desktopView.schema.tabs[0].fields[2].javascript = "function brokenWidget() {\n  const x = ;\n}";
+const tplValReport = Validator.validateBundle(JSON.stringify(brokenTemplateDoc), JsonEngine, "template");
+assert(tplValReport.jsonValid === true, "Broken-JS Template JSON structure is still valid JSON");
+assert(tplValReport.detectedType === "template", `validateBundle reports detectedType 'template' (got: ${tplValReport.detectedType})`);
+assert(tplValReport.widgetsChecked === 4, `Checked all 4 scripted widgets (got: ${tplValReport.widgetsChecked})`);
+assert(tplValReport.hasScriptErrors === true && tplValReport.scriptErrors.length === 1, "Found exact 1 widget JS error");
+assert(
+  tplValReport.scriptErrors[0].kind === "template" &&
+    tplValReport.scriptErrors[0].widgetName === "received_date" &&
+    tplValReport.scriptErrors[0].widgetLabel === "Received Date",
+  "Attributed JS error directly to widget 'Received Date' (received_date)"
+);
+
+// Test JsonEngine.updateWidgetScript round-trip preserving CRLF and %2B
+const clonedTpl = JSON.parse(JSON.stringify(SAMPLE_BASE_TEMPLATE_JSON));
+const updatedWidgetRes = JsonEngine.updateWidgetScript(
+  clonedTpl,
+  actionPlanBase.widgetPath,
+  templateEncodedJs,
+  { lineEndingPreference: "crlf", indentation: 2, originalHadCrLf: true }
+);
+const reExtracted = JsonEngine.findAllTemplateWidgets(updatedWidgetRes.updatedObj);
+const updatedActionPlan = reExtracted.find(w => w.widgetName === "action_plan");
+const untouchedClaim = reExtracted.find(w => w.widgetName === "claim_id");
+assert(
+  updatedActionPlan.hasCrLf === true && updatedActionPlan.raw.includes("\r\n"),
+  "updateWidgetScript encodes updated JS back with CRLF line endings"
+);
+assert(
+  updatedActionPlan.raw.includes("%2B"),
+  "updateWidgetScript preserves %2B URL-encoded plus non-destructively"
+);
+assert(
+  untouchedClaim.raw === claimBase.raw,
+  "updateWidgetScript leaves sibling template widgets untouched"
+);
 
 console.log("\n====================================");
 console.log(`Results: ${passed} passed, ${failed} failed`);

@@ -6,7 +6,12 @@
  */
 
 import { JsonEngine } from "./json-engine.js";
-import { SAMPLE_BASE_JSON, SAMPLE_TARGET_JSON } from "./sample-data.js";
+import {
+  SAMPLE_BASE_JSON,
+  SAMPLE_TARGET_JSON,
+  SAMPLE_BASE_TEMPLATE_JSON,
+  SAMPLE_TARGET_TEMPLATE_JSON
+} from "./sample-data.js";
 import { DiffModal } from "./diff-modal.js";
 import { Validator } from "./validator.js";
 import { DiffEngine } from "./diff-engine.js";
@@ -52,6 +57,8 @@ class InoJsonApp {
     this.leftReport = null;
     this.rightReport = null;
     this.lineEndingPreference = "crlf";
+    this.diffModePreference = "auto";
+    this.effectiveDiffMode = "bundle";
     this._suppressDirtyCheck = false;
     this._autoSaveTimers = { left: null, right: null };
 
@@ -401,10 +408,17 @@ class InoJsonApp {
       this.openFullJsonDiff();
     });
 
+    // Diff target type selector (Auto | Bundle | Template)
+    document.querySelectorAll("#diffModeSelector .mode-pill-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.diffMode || "auto";
+        this.setDiffModePreference(mode);
+      });
+    });
+
     // Sample data button
     document.getElementById("btnLoadSample")?.addEventListener("click", () => {
       this.loadSampleData();
-      this.showToast("🚀 Loaded realistic sample low-code bundles!");
     });
 
     // Clear all button
@@ -983,6 +997,7 @@ class InoJsonApp {
 
     this.diffModal.open(origObj, curObj, {
       preferredScript: DiffModal.FULL_JSON_KEY,
+      diffMode: this.effectiveDiffMode,
       leftRawText: fs.originalText,
       rightRawText: currentText,
       hasLeft: true,
@@ -994,23 +1009,89 @@ class InoJsonApp {
     });
   }
 
+  setDiffModePreference(mode = "auto") {
+    this.diffModePreference = ["auto", "bundle", "template"].includes(mode) ? mode : "auto";
+    document.querySelectorAll("#diffModeSelector .mode-pill-btn").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.diffMode === this.diffModePreference);
+    });
+    this.analyzeInputs();
+    const label =
+      this.diffModePreference === "template"
+        ? "🧩 Switched to Template Widget Diff Mode"
+        : this.diffModePreference === "bundle"
+        ? "📦 Switched to Bundle Clientscripts Diff Mode"
+        : `⚡ Auto-Detect Mode (Active: ${this.effectiveDiffMode === "template" ? "Template Widgets" : "Bundle Scripts"})`;
+    this.showToast(label);
+  }
+
+  resolveEffectiveDiffMode(leftParsed, rightParsed) {
+    if (this.diffModePreference === "bundle") return "bundle";
+    if (this.diffModePreference === "template") return "template";
+
+    const leftDet = leftParsed ? JsonEngine.detectDocumentType(leftParsed) : null;
+    const rightDet = rightParsed ? JsonEngine.detectDocumentType(rightParsed) : null;
+
+    const hasAnyBundle = Boolean(leftDet?.hasBundle || rightDet?.hasBundle);
+    const hasAnyTemplate = Boolean(leftDet?.hasTemplate || rightDet?.hasTemplate);
+
+    if (hasAnyTemplate && !hasAnyBundle) return "template";
+    if (hasAnyBundle) return "bundle";
+    if (hasAnyTemplate) return "template";
+    return "bundle";
+  }
+
+  updateModeUI(mode, leftParsed, rightParsed) {
+    const autoBtn = document.getElementById("btnModeAuto");
+    if (autoBtn) {
+      if (this.diffModePreference === "auto" && (leftParsed || rightParsed)) {
+        autoBtn.textContent = mode === "template" ? "Auto · 🧩 Template" : "Auto · 📦 Bundle";
+      } else {
+        autoBtn.textContent = "Auto";
+      }
+    }
+
+    const ctaTitle = document.getElementById("btnDiffCtaTitle");
+    const ctaSubtitle = document.getElementById("btnDiffCtaSubtitle");
+    if (mode === "template") {
+      if (ctaTitle) ctaTitle.textContent = "Diff Widget JavaScript & Merge";
+      if (ctaSubtitle) ctaSubtitle.textContent = "Widget-wise JS diff displaying active widget label & field";
+    } else {
+      if (ctaTitle) ctaTitle.textContent = "Open Readable Scripts & Compare Diff";
+      if (ctaSubtitle) ctaSubtitle.textContent = "Unescape & merge prescript / postscript / onSaveScript";
+    }
+  }
+
   loadSampleData() {
     this.clearFileState("left");
     this.clearFileState("right");
-    const baseStr = JSON.stringify(SAMPLE_BASE_JSON, null, 2);
-    const targetStr = JSON.stringify(SAMPLE_TARGET_JSON, null, 2);
-    this.setLeftJson(baseStr);
-    this.setRightJson(targetStr);
+    const useTemplate =
+      this.diffModePreference === "template" ||
+      (this.diffModePreference === "auto" && this.effectiveDiffMode === "template");
+
+    const baseObj = useTemplate ? SAMPLE_BASE_TEMPLATE_JSON : SAMPLE_BASE_JSON;
+    const targetObj = useTemplate ? SAMPLE_TARGET_TEMPLATE_JSON : SAMPLE_TARGET_JSON;
+    this.setLeftJson(JSON.stringify(baseObj, null, 2));
+    this.setRightJson(JSON.stringify(targetObj, null, 2));
     this.analyzeInputs();
+    this.showToast(
+      useTemplate ? "🧩 Loaded realistic sample Form Template JSONs!" : "🚀 Loaded realistic sample low-code bundles!"
+    );
   }
 
   analyzeInputs() {
     const leftText = this.getLeftText().trim();
     const rightText = this.getRightText().trim();
 
-    // 1. Run deep bundle validation (JSON structure + embedded client scripts)
-    this.leftReport = Validator.validateBundle(leftText, JsonEngine);
-    this.rightReport = Validator.validateBundle(rightText, JsonEngine);
+    // 1. Run deep validation (JSON structure + Bundle clientscripts + Template widget scripts)
+    this.leftReport = Validator.validateBundle(leftText, JsonEngine, this.diffModePreference);
+    this.rightReport = Validator.validateBundle(rightText, JsonEngine, this.diffModePreference);
+
+    this.leftParsed = this.leftReport.jsonValid ? this.leftReport.jsonDiag.data : null;
+    this.rightParsed = this.rightReport.jsonValid ? this.rightReport.jsonDiag.data : null;
+
+    // Resolve active mode (Auto vs Bundle vs Template)
+    this.effectiveDiffMode = this.resolveEffectiveDiffMode(this.leftParsed, this.rightParsed);
+    this.updateModeUI(this.effectiveDiffMode, this.leftParsed, this.rightParsed);
 
     // 2. Render dedicated Validation Diagnostics Panels
     this.renderValidationPanel("left", this.leftReport, leftText);
@@ -1020,16 +1101,16 @@ class InoJsonApp {
     this.updateStatusBadge(this.leftStatusEl, this.leftReport, leftText, "left");
     this.updateStatusBadge(this.rightStatusEl, this.rightReport, rightText, "right");
 
-    this.leftParsed = this.leftReport.jsonValid ? this.leftReport.jsonDiag.data : null;
-    this.rightParsed = this.rightReport.jsonValid ? this.rightReport.jsonDiag.data : null;
-
-    // 4. Detect and render client scripts / JSON structure chips
+    // 4. Detect and render Bundle clientscripts or Template widget JS pills
     let leftBlocks = [];
     let rightBlocks = [];
+    let leftWidgets = [];
+    let rightWidgets = [];
 
     if (this.leftParsed) {
       leftBlocks = JsonEngine.findAllClientScripts(this.leftParsed);
-      this.renderScriptsList(this.leftScriptsListEl, leftBlocks, this.leftParsed);
+      leftWidgets = JsonEngine.findAllTemplateWidgets(this.leftParsed);
+      this.renderScriptsList(this.leftScriptsListEl, leftBlocks, this.leftParsed, leftWidgets);
     } else if (!leftText) {
       this.leftScriptsListEl.innerHTML = `<span class="empty-hint">No JSON entered (optional for comparison)</span>`;
     } else {
@@ -1038,7 +1119,8 @@ class InoJsonApp {
 
     if (this.rightParsed) {
       rightBlocks = JsonEngine.findAllClientScripts(this.rightParsed);
-      this.renderScriptsList(this.rightScriptsListEl, rightBlocks, this.rightParsed);
+      rightWidgets = JsonEngine.findAllTemplateWidgets(this.rightParsed);
+      this.renderScriptsList(this.rightScriptsListEl, rightBlocks, this.rightParsed, rightWidgets);
     } else if (!rightText) {
       this.rightScriptsListEl.innerHTML = `<span class="empty-hint">No JSON entered (optional for comparison)</span>`;
     } else {
@@ -1047,7 +1129,7 @@ class InoJsonApp {
 
     this.updateFileSyncUI("left");
     this.updateFileSyncUI("right");
-    this.updateComparisonSummary(leftBlocks, rightBlocks, leftText, rightText);
+    this.updateComparisonSummary(leftBlocks, rightBlocks, leftText, rightText, leftWidgets, rightWidgets);
   }
 
   renderValidationPanel(side, report, rawText) {
@@ -1177,6 +1259,10 @@ class InoJsonApp {
     // Case 3: JSON is valid, BUT embedded JavaScript has a syntax error!
     if (report.hasScriptErrors && report.scriptErrors.length > 0) {
       const firstErr = report.scriptErrors[0];
+      const errScriptDisplay =
+        firstErr.kind === "template"
+          ? `${firstErr.widgetLabel || firstErr.widgetName} (${firstErr.widgetName})`
+          : firstErr.scriptKey;
       const jsDiag = firstErr.diagnostic;
       const snippetHtml = jsDiag.snippet
         ? `
@@ -1204,7 +1290,7 @@ class InoJsonApp {
           <div class="val-card-header">
             <div class="val-header-left">
               <svg class="val-icon-warn" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-              <span class="val-title">JavaScript Error in ${this.escapeHtml(firstErr.scriptKey)}</span>
+              <span class="val-title">JavaScript Error in ${this.escapeHtml(errScriptDisplay)}</span>
               <span class="val-loc-pill">Line ${jsDiag.line || 1}, Col ${jsDiag.column || 1}</span>
             </div>
             <div class="val-header-actions">
@@ -1233,10 +1319,12 @@ class InoJsonApp {
 
     // Case 4: Everything is valid!
     const lineCount = rawText ? rawText.split(/\r?\n/).length : 0;
-    const scriptLabel =
-      report.scriptsChecked > 0
-        ? `✓ ${report.scriptsChecked} embedded script(s) valid JS`
-        : "✓ Valid JSON (Ready for Full JSON Compare)";
+    let scriptLabel = "✓ Valid JSON (Ready for Full JSON Compare)";
+    if (report.widgetsChecked > 0 && (this.effectiveDiffMode === "template" || report.scriptsChecked === 0)) {
+      scriptLabel = `✓ ${report.widgetsChecked} widget JS script(s) valid`;
+    } else if (report.scriptsChecked > 0) {
+      scriptLabel = `✓ ${report.scriptsChecked} embedded script(s) valid JS`;
+    }
     container.innerHTML = `
       <div class="val-bar-valid">
         <div class="val-bar-left">
@@ -1339,21 +1427,72 @@ class InoJsonApp {
       el.title = `Click to jump to Line ${report.jsonDiag.line || 1}: ${report.jsonDiag.message}`;
     } else if (report.hasScriptErrors) {
       const firstErr = report.scriptErrors[0];
+      const errName = firstErr.kind === "template" ? firstErr.widgetName : firstErr.scriptKey;
       el.className = "status-tag tag-status-pill tag-warn";
-      el.innerHTML = `⚠ JS Error in ${firstErr.scriptKey} (Line ${firstErr.diagnostic.line || 1})`;
-      el.title = "JSON syntax is valid, but embedded clientscript has JavaScript syntax errors. Click to inspect.";
+      el.innerHTML = `⚠ JS Error in ${this.escapeHtml(errName)} (Line ${firstErr.diagnostic.line || 1})`;
+      el.title = "JSON syntax is valid, but embedded JavaScript has syntax errors. Click to inspect.";
     } else {
       const hasCrLf = rawText.includes("\r\n");
       const lineCount = rawText ? rawText.split(/\r?\n/).length : 0;
       el.className = "status-tag tag-status-pill tag-valid";
       el.innerHTML = `✓ Valid JSON (${lineCount} lines • 0 errors)`;
-      el.title = `JSON bundle and all ${report.scriptsChecked} embedded scripts are 100% syntactically valid (${hasCrLf ? "CRLF" : "LF"})`;
+      const countDesc =
+        report.widgetsChecked > 0 && this.effectiveDiffMode === "template"
+          ? `${report.widgetsChecked} widget JS scripts`
+          : `${report.scriptsChecked} embedded scripts`;
+      el.title = `JSON structure and all ${countDesc} are 100% syntactically valid (${hasCrLf ? "CRLF" : "LF"})`;
     }
   }
 
-  renderScriptsList(container, blocks, parsedObj) {
+  renderScriptsList(container, blocks, parsedObj, widgets = []) {
     if (!container) return;
+
+    if (this.effectiveDiffMode === "template") {
+      if (widgets.length === 0) {
+        container.innerHTML = `<span class="tag-valid-info">✓ Valid JSON (no template widget fields found — switch to <strong>📦 Bundle</strong> or use <strong>Compare Full JSON</strong>)</span>`;
+        return;
+      }
+
+      const scriptedWidgets = widgets.filter(w => w.hasScriptContent);
+      const displayWidgets = scriptedWidgets.length > 0 ? scriptedWidgets : widgets;
+      const tplName = widgets[0]?.templateName || "Template Fields";
+
+      container.innerHTML = `
+        <div class="block-chip widget-block-chip">
+          <span class="block-path">🧩 ${this.escapeHtml(tplName)} (${scriptedWidgets.length} scripted / ${widgets.length} widgets)</span>
+          <div class="block-scripts">
+            ${displayWidgets
+              .map(w => {
+                const labelTitle = `${w.widgetLabel} (${w.widgetName}) • widget: ${w.widgetType}${w.tabLabel ? ` • Tab: ${w.tabLabel}` : ""}`;
+                return `<span class="script-pill widget-pill" title="Click to diff/edit JS for: ${this.escapeHtml(labelTitle)}" data-script="${this.escapeHtml(w.id)}" role="button" style="cursor: pointer;">
+                  <span class="pill-dot"></span>
+                  <span class="pill-wtype">${this.escapeHtml(w.widgetType)}</span>
+                  <span>${this.escapeHtml(w.widgetLabel)}</span>
+                </span>`;
+              })
+              .join("")}
+          </div>
+        </div>
+      `;
+
+      container.querySelectorAll(".script-pill").forEach(pill => {
+        pill.addEventListener("click", () => {
+          this.openDiffDialog(pill.dataset.script);
+        });
+      });
+      return;
+    }
+
     if (blocks.length === 0) {
+      if (widgets.length > 0) {
+        container.innerHTML = `
+          <span class="tag-valid-info">✓ Valid Template JSON (${widgets.length} widgets) — <button class="btn-switch-template-inline" type="button">Switch to 🧩 Template Mode</button></span>
+        `;
+        container.querySelector(".btn-switch-template-inline")?.addEventListener("click", () => {
+          this.setDiffModePreference("template");
+        });
+        return;
+      }
       const keyCount =
         parsedObj && typeof parsedObj === "object"
           ? Array.isArray(parsedObj)
@@ -1394,7 +1533,7 @@ class InoJsonApp {
     });
   }
 
-  updateComparisonSummary(leftBlocks, rightBlocks, leftText = "", rightText = "") {
+  updateComparisonSummary(leftBlocks, rightBlocks, leftText = "", rightText = "", leftWidgets = [], rightWidgets = []) {
     if (!this.compareSummaryEl) return;
 
     const hasLeft = Boolean(this.leftParsed);
@@ -1412,7 +1551,7 @@ class InoJsonApp {
       this.compareSummaryEl.innerHTML = `
         <div class="summary-status waiting">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-          <span>Paste or upload JSON above to validate, inspect scripts, or compare Full JSON</span>
+          <span>Paste or upload JSON above to validate, inspect scripts/widgets, or compare Full JSON</span>
         </div>
       `;
       return;
@@ -1456,7 +1595,114 @@ class InoJsonApp {
         </div>`;
     }
 
-    // Case 2 / 3: Only ONE valid JSON provided
+    // Template Widget-Wise Summary Branch
+    if (this.effectiveDiffMode === "template") {
+      const leftMap = new Map(leftWidgets.map(w => [w.id, w]));
+      const matched = new Set();
+      const paired = [];
+
+      for (const rw of rightWidgets) {
+        const lw = leftMap.get(rw.id) || null;
+        if (lw) matched.add(lw.id);
+        paired.push({
+          id: rw.id,
+          label: rw.widgetLabel,
+          name: rw.widgetName,
+          type: rw.widgetType,
+          left: lw,
+          right: rw,
+          presence: lw ? "both" : "right-only"
+        });
+      }
+      for (const lw of leftWidgets) {
+        if (matched.has(lw.id)) continue;
+        paired.push({
+          id: lw.id,
+          label: lw.widgetLabel,
+          name: lw.widgetName,
+          type: lw.widgetType,
+          left: lw,
+          right: null,
+          presence: "left-only"
+        });
+      }
+
+      const scriptedPaired = paired.filter(p => p.left?.hasScriptContent || p.right?.hasScriptContent);
+      const displayPaired = scriptedPaired.length > 0 ? scriptedPaired : paired;
+      this.btnOpenDiffModal.disabled = paired.length === 0;
+
+      if (!hasLeft || !hasRight) {
+        const sideLabel = hasLeft ? "Base" : "Target";
+        const widgetChips = displayPaired
+          .map(w => `
+            <div class="script-status-chip chip-same widget-summary-chip" data-script="${this.escapeHtml(w.id)}" role="button" title="Click to open widget JS: ${this.escapeHtml(w.label)} (${this.escapeHtml(w.name)})" style="cursor: pointer;">
+              <span class="chip-name">🧩 ${this.escapeHtml(w.label)} <small class="chip-wtype">[${this.escapeHtml(w.type)}]</small></span>
+              <span class="chip-state">Ready</span>
+            </div>
+          `)
+          .join("");
+
+        this.compareSummaryEl.innerHTML = `
+          <div class="summary-active-row">
+            <div class="chips-group">
+              ${fullJsonChipHtml}
+              ${widgetChips}
+            </div>
+            <div class="hint-text">✓ ${sideLabel} Template JSON loaded (${scriptedPaired.length} scripted widget${scriptedPaired.length === 1 ? "" : "s"} out of ${paired.length} fields). Click any widget pill to inspect JS, or load the 2nd Template JSON to diff.</div>
+          </div>
+        `;
+        this.bindSummaryChipClicks();
+        return;
+      }
+
+      let diffCount = 0;
+      const widgetChipsHtml = displayPaired
+        .map(w => {
+          const lCode = w.left?.readable || "";
+          const rCode = w.right?.readable || "";
+          let statusClass = "chip-same";
+          let statusText = "Identical";
+
+          if (w.presence === "right-only") {
+            statusClass = "chip-added";
+            statusText = "+Added Widget";
+            diffCount++;
+          } else if (w.presence === "left-only") {
+            statusClass = "chip-removed";
+            statusText = "-Removed Widget";
+            diffCount++;
+          } else if (lCode !== rCode) {
+            statusClass = "chip-diff";
+            statusText = "Diff Detected";
+            diffCount++;
+          }
+
+          return `
+            <div class="script-status-chip ${statusClass} widget-summary-chip" data-script="${this.escapeHtml(w.id)}" role="button" title="Click to diff widget JS: ${this.escapeHtml(w.label)} (${this.escapeHtml(w.name)}) • Type: ${this.escapeHtml(w.type)}" style="cursor: pointer;">
+              <span class="chip-name">🧩 ${this.escapeHtml(w.label)} <small class="chip-wtype">[${this.escapeHtml(w.type)}]</small></span>
+              <span class="chip-state">${statusText}</span>
+            </div>
+          `;
+        })
+        .join("");
+
+      const tplName = rightWidgets[0]?.templateName || leftWidgets[0]?.templateName || "Template";
+      this.compareSummaryEl.innerHTML = `
+        <div class="summary-active-row">
+          <div class="chips-group">
+            ${fullJsonChipHtml}
+            ${widgetChipsHtml}
+          </div>
+          <div class="hint-text">
+            🧩 <strong>${this.escapeHtml(tplName)}</strong>: <strong>${diffCount}</strong> widget JS diff(s) across ${scriptedPaired.length} scripted widgets (${paired.length} total fields). Click any widget pill to diff its JS directly.
+          </div>
+        </div>
+      `;
+      this.bindSummaryChipClicks();
+      return;
+    }
+
+    // Case 2 / 3: Only ONE valid JSON provided (Bundle mode)
     if ((hasLeft && !hasRight) || (!hasLeft && hasRight)) {
       const sideLabel = hasLeft ? "Base" : "Target";
       const blocks = hasLeft ? leftBlocks : rightBlocks;
@@ -1576,6 +1822,7 @@ class InoJsonApp {
 
     this.diffModal.open(baseObj, targetObj, {
       preferredScript: DiffModal.FULL_JSON_KEY,
+      diffMode: this.effectiveDiffMode,
       leftRawText: hasLeft ? leftRaw : rightRaw,
       rightRawText: hasRight ? rightRaw : leftRaw,
       hasLeft,
@@ -1592,7 +1839,7 @@ class InoJsonApp {
     const hasRight = Boolean(this.rightParsed);
 
     if (!hasLeft && !hasRight) {
-      this.showToast("⚠️ Please paste or upload a valid JSON bundle first!");
+      this.showToast("⚠️ Please paste or upload a valid JSON document first!");
       return;
     }
 
@@ -1601,9 +1848,9 @@ class InoJsonApp {
     const baseObj = this.leftParsed || this.rightParsed;
     const targetObj = this.rightParsed || this.leftParsed;
 
-    // Pick a smart default script to open
+    // Pick a smart default script (or let DiffModal pick best widget in template mode)
     let scriptToOpen = preferredScript;
-    if (!scriptToOpen) {
+    if (!scriptToOpen && this.effectiveDiffMode !== "template") {
       const leftBlocks = JsonEngine.findAllClientScripts(baseObj);
       const rightBlocks = JsonEngine.findAllClientScripts(targetObj);
       const bL = leftBlocks[0];
@@ -1632,7 +1879,8 @@ class InoJsonApp {
     }
 
     this.diffModal.open(baseObj, targetObj, {
-      preferredScript: scriptToOpen || DiffModal.FULL_JSON_KEY,
+      preferredScript: this.effectiveDiffMode === "template" ? scriptToOpen : scriptToOpen || DiffModal.FULL_JSON_KEY,
+      diffMode: this.effectiveDiffMode,
       leftRawText: hasLeft ? leftRaw : rightRaw,
       rightRawText: hasRight ? rightRaw : leftRaw,
       hasLeft,

@@ -70,3 +70,106 @@ export const SAMPLE_TARGET_JSON = {
     { "field": "received_date", "rule": "valid_date" }
   ]
 };
+
+export const SAMPLE_BASE_TEMPLATE_JSON = {
+  "_id": "tpl_create_case_v1",
+  "name": "PD/PC Create Case Form",
+  "id": "691",
+  "active": true,
+  "parentBundleId": "100354",
+  "desktopView": {
+    "schema": {
+      "tabs": [
+        {
+          "name": "case_details",
+          "text": "Case Details",
+          "fields": [
+            {
+              "name": "action_plan",
+              "text": "Action Plan",
+              "widget": "radio",
+              "isJavascript": true,
+              "javascript": "debugger;\r\nmain();\r\nfunction main() {\r\n  const actionPlan = model.action_plan;\r\n  if (!actionPlan) return;\r\n  if (actionPlan === \"Provider Dispute\") {\r\n    fieldList.claim_id.hidden = false;\r\n    fieldList.caseType.disabled = true;\r\n    model.caseType = \"Standard Post Service Dispute\";\r\n  } else if (actionPlan === \"Provider Complaint\") {\r\n    fieldList.claim_id.hidden = true;\r\n    fieldList.caseType.disabled = false;\r\n  }\r\n}\r\n"
+            },
+            {
+              "name": "claim_id",
+              "text": "Claim ID",
+              "widget": "bundleFilter",
+              "isJavascript": true,
+              "javascript": "console.log(\"Claim ID changed\");\r\nif (model.claim_id) {\r\n  fieldList.product_type.mandatory = true;\r\n}\r\n"
+            },
+            {
+              "name": "received_date",
+              "text": "Received Date",
+              "widget": "dateTimeField",
+              "isJavascript": true,
+              "javascript": "debugger;\r\nmain();\r\nfunction main() {\r\n  const actionPlan = model?.action_plan;\r\n  if (!actionPlan) return;\r\n  model.BPCData = editor.getBPCRecordValue(model) || null;\r\n}\r\n"
+            },
+            {
+              "name": "attach_documents_or_not",
+              "text": "Do You Want to Attach Document(s)?",
+              "widget": "radio",
+              "isJavascript": true,
+              "javascript": "if (model) {\r\n  const showDocs = model.attach_documents_or_not === \"Yes\";\r\n  fieldList.document_type.hidden = !showDocs;\r\n  fieldList.attachments.hidden = !showDocs;\r\n}\r\n"
+            }
+          ]
+        }
+      ]
+    }
+  }
+};
+
+export const SAMPLE_TARGET_TEMPLATE_JSON = {
+  "_id": "tpl_create_case_v2",
+  "name": "PD/PC Create Case Form",
+  "id": "691",
+  "active": true,
+  "parentBundleId": "100354",
+  "desktopView": {
+    "schema": {
+      "tabs": [
+        {
+          "name": "case_details",
+          "text": "Case Details",
+          "fields": [
+            {
+              "name": "action_plan",
+              "text": "Action Plan",
+              "widget": "radio",
+              "isJavascript": true,
+              "javascript": "debugger;\r\nmain();\r\nfunction main() {\r\n  const parentBundle = editor.appService.currentBundleId;\r\n  const bundleMap = new Map([[\"100367\", \"Provider Complaint\"], [\"100354\", \"Provider Dispute\"]]);\r\n  const selected = bundleMap.get(String(parentBundle));\r\n  if (selected) model.action_plan = selected;\r\n  const actionPlan = model.action_plan;\r\n  if (!actionPlan) return;\r\n  if (actionPlan === \"Provider Dispute\") {\r\n    fieldList.claim_id.hidden = false;\r\n    fieldList.caseType.disabled = true;\r\n    model.caseType = \"Standard Post Service Dispute\";\r\n  } else if (actionPlan === \"Provider Complaint\") {\r\n    fieldList.claim_id.hidden = true;\r\n    fieldList.caseType.disabled = false;\r\n    fieldList.filed_by.mandatory = true;\r\n  }\r\n}\r\n"
+            },
+            {
+              "name": "claim_id",
+              "text": "Claim ID",
+              "widget": "bundleFilter",
+              "isJavascript": true,
+              "javascript": "console.log(\"Claim ID changed\");\r\nif (model.claim_id) {\r\n  fieldList.product_type.mandatory = true;\r\n}\r\n"
+            },
+            {
+              "name": "received_date",
+              "text": "Received Date",
+              "widget": "dateTimeField",
+              "isJavascript": true,
+              "javascript": "debugger;\r\nmain();\r\nfunction main() {\r\n  const actionPlan = model?.action_plan;\r\n  if (!actionPlan) return;\r\n  model.BPCData = editor.getBPCRecordValue(model) || null;\r\n  if (model.BPCData && Object.keys(model.BPCData).length === 0) {\r\n    console.warn(\"BPC config missing\");\r\n  }\r\n}\r\n"
+            },
+            {
+              "name": "able_to_determine_event_date",
+              "text": "Able to Determine Event Date",
+              "widget": "radio",
+              "isJavascript": true,
+              "javascript": "if (model && model.action_plan === \"Provider Complaint\" && model.able_to_determine_event_date) {\r\n  const able = model.able_to_determine_event_date === \"Yes\";\r\n  fieldList.event_date.hidden = !able;\r\n}\r\n"
+            },
+            {
+              "name": "attach_documents_or_not",
+              "text": "Do You Want to Attach Document(s)?",
+              "widget": "radio",
+              "isJavascript": true,
+              "javascript": "if (model) {\r\n  const showDocs = model.attach_documents_or_not === \"Yes\";\r\n  fieldList.document_type.hidden = !showDocs;\r\n  fieldList.attachments.hidden = !showDocs;\r\n  fieldList.note.mandatory = false;\r\n}\r\n"
+            }
+          ]
+        }
+      ]
+    }
+  }
+};

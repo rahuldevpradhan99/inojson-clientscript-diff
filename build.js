@@ -28,8 +28,9 @@ for (const relPath of files) {
   const fullPath = path.join(__dirname, relPath);
   let content = fs.readFileSync(fullPath, "utf-8");
 
-  // Strip import statements
-  content = content.replace(/^import\s+.*?;?\s*$/gm, "");
+  // Strip single-line and multi-line ES import statements
+  content = content.replace(/^import\s+[\s\S]*?\s+from\s+["'][^"']+["'];?\s*$/gm, "");
+  content = content.replace(/^import\s+["'][^"']+["'];?\s*$/gm, "");
 
   // Convert "export const Foo =" or "export class Foo" into "const Foo =" / "class Foo"
   content = content.replace(/^export\s+(const|let|var|class|function)\s+/gm, "$1 ");

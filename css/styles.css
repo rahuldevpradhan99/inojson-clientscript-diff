@@ -1313,3 +1313,100 @@ body.modal-open {
   transform: translateY(-1px);
 }
 
+
+/* Bundle vs Template Mode Selector */
+.diff-mode-selector {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background-color: var(--bg-input);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+}
+
+.mode-pill-btn {
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+
+.mode-pill-btn:hover {
+  color: var(--text-main);
+  background-color: rgba(255, 255, 255, 0.05);
+}
+
+.mode-pill-btn.active {
+  background-color: var(--accent-blue);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+/* Template Widget Pills & Summary Chips */
+.scripts-detection-bar {
+  max-height: 76px;
+  overflow-y: auto;
+}
+
+.widget-block-chip {
+  align-items: flex-start;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.widget-pill .pill-wtype {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(163, 113, 247, 0.18);
+  color: #d2a8ff;
+  font-family: var(--font-mono);
+}
+
+.chips-group {
+  max-height: 82px;
+  overflow-y: auto;
+  flex-wrap: wrap;
+}
+
+.chip-added {
+  background-color: rgba(46, 160, 67, 0.18);
+  border: 1px solid rgba(46, 160, 67, 0.45);
+  color: #56d364;
+}
+
+.chip-removed {
+  background-color: rgba(248, 81, 73, 0.16);
+  border: 1px solid rgba(248, 81, 73, 0.45);
+  color: #ff7b72;
+}
+
+.chip-wtype {
+  font-size: 10.5px;
+  opacity: 0.85;
+  color: #d2a8ff;
+}
+
+.btn-switch-template-inline {
+  margin-left: 6px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #79c0ff;
+  background: rgba(56, 139, 253, 0.16);
+  border: 1px solid rgba(56, 139, 253, 0.4);
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.btn-switch-template-inline:hover {
+  background: rgba(56, 139, 253, 0.28);
+  color: #ffffff;
+}
